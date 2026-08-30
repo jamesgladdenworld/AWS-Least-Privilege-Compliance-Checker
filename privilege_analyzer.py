@@ -228,6 +228,7 @@ class PrivilegeAnalyzer:
                     
                     # Analyze privileges
                     self._analyze_entity_privileges(role_analysis)
+                    self._analyze_trust_policy(role_analysis)
                     roles.append(role_analysis)
             
             return roles
@@ -286,20 +287,128 @@ class PrivilegeAnalyzer:
                             findings.append("Allows access to all resources")
                             recommendations.append("Restrict resource access to specific ARNs")
         
-        # Determine risk level
-        if risk_score >= 70:
-            risk_level = 'CRITICAL'
-        elif risk_score >= 40:
-            risk_level = 'HIGH'
-        elif risk_score >= 20:
-            risk_level = 'MEDIUM'
-        else:
-            risk_level = 'LOW'
-        
         entity['risk_score'] = risk_score
-        entity['risk_level'] = risk_level
+        entity['risk_level'] = self._risk_level(risk_score)
         entity['findings'] = findings
         entity['recommendations'] = recommendations
+    
+    @staticmethod
+    def _risk_level(risk_score: int) -> str:
+        """Map a numeric risk score to a risk band."""
+        if risk_score >= 70:
+            return 'CRITICAL'
+        if risk_score >= 40:
+            return 'HIGH'
+        if risk_score >= 20:
+            return 'MEDIUM'
+        return 'LOW'
+    
+    @staticmethod
+    def _principal_entries(principal: Any) -> List[tuple]:
+        """
+        Flatten a trust policy Principal element into (principal_type, value) pairs.
+        
+        The Principal element is polymorphic: it can be the string "*", or a dict
+        mapping a principal type (AWS, Service, Federated, CanonicalUser) to either
+        a single string or a list of strings.
+        """
+        if isinstance(principal, str):
+            return [('AWS', principal)]
+        
+        entries = []
+        if isinstance(principal, dict):
+            for principal_type, values in principal.items():
+                if isinstance(values, str):
+                    values = [values]
+                for value in values:
+                    entries.append((principal_type, value))
+        return entries
+    
+    @staticmethod
+    def _principal_account_id(value: str) -> Optional[str]:
+        """Extract the AWS account ID from a principal ARN or bare account ID."""
+        if value.isdigit():
+            return value
+        if value.startswith('arn:'):
+            parts = value.split(':')
+            if len(parts) > 4 and parts[4].isdigit():
+                return parts[4]
+        return None
+    
+    def _analyze_trust_policy(self, role: Dict[str, Any]):
+        """
+        Analyze a role's trust policy for unsafe assume-role configurations.
+        
+        Checks who may assume the role rather than what the role can do: anonymous
+        principals, cross-account and federated access, and whether cross-account
+        trust is constrained by an ExternalId, MFA, or organization condition.
+        """
+        trust_policy = role.get('trust_policy')
+        if not isinstance(trust_policy, dict):
+            return
+        
+        risk_score = role.get('risk_score', 0)
+        findings = role.get('findings', [])
+        recommendations = role.get('recommendations', [])
+        cross_account_ids = set()
+        
+        statements = trust_policy.get('Statement', [])
+        if not isinstance(statements, list):
+            statements = [statements]
+        
+        for statement in statements:
+            if not isinstance(statement, dict) or statement.get('Effect') != 'Allow':
+                continue
+            
+            condition = statement.get('Condition') or {}
+            condition_text = json.dumps(condition)
+            constrained = any(
+                key in condition_text
+                for key in ('sts:ExternalId', 'aws:MultiFactorAuthPresent', 'aws:PrincipalOrgID')
+            )
+            
+            for principal_type, value in self._principal_entries(statement.get('Principal', {})):
+                if value == '*':
+                    risk_score += 50
+                    findings.append('Trust policy allows any principal to assume the role')
+                    recommendations.append(
+                        'Restrict the trust policy Principal to specific accounts or roles'
+                    )
+                    continue
+                
+                if principal_type == 'Federated':
+                    risk_score += 10
+                    findings.append(f'Trust policy allows federated principal: {value}')
+                    if not condition:
+                        risk_score += 15
+                        recommendations.append(
+                            f'Add a Condition constraining the federated trust for {value}'
+                        )
+                    continue
+                
+                if principal_type != 'AWS':
+                    continue
+                
+                account_id = self._principal_account_id(value)
+                if account_id is None or account_id == self.account_id:
+                    continue
+                
+                cross_account_ids.add(account_id)
+                risk_score += 25
+                findings.append(f'Trust policy allows cross-account access from {account_id}')
+                
+                if not constrained:
+                    risk_score += 15
+                    recommendations.append(
+                        f'Require an ExternalId or MFA condition for cross-account trust '
+                        f'from {account_id}'
+                    )
+        
+        role['cross_account_principals'] = sorted(cross_account_ids)
+        role['risk_score'] = risk_score
+        role['risk_level'] = self._risk_level(risk_score)
+        role['findings'] = findings
+        role['recommendations'] = recommendations
     
     def generate_compliance_report(self, users: List[Dict[str, Any]], 
                                  roles: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -317,7 +426,8 @@ class PrivilegeAnalyzer:
                 'high_risk': 0,
                 'medium_risk': 0,
                 'low_risk': 0,
-                'admin_policies_count': 0
+                'admin_policies_count': 0,
+                'cross_account_roles': 0
             },
             'entities': all_entities,
             'recommendations': [],
@@ -340,6 +450,9 @@ class PrivilegeAnalyzer:
             for policy in entity.get('attached_policies', []):
                 if policy.get('PolicyArn') in self.admin_policies:
                     report['summary']['admin_policies_count'] += 1
+            
+            if entity.get('cross_account_principals'):
+                report['summary']['cross_account_roles'] += 1
         
         # Generate executive summary
         total = report['summary']['total_entities']
@@ -366,6 +479,8 @@ class PrivilegeAnalyzer:
             report['recommendations'].append(f"Review {high_risk} entities with high-risk configurations")
         if report['summary']['admin_policies_count'] > 0:
             report['recommendations'].append(f"Audit {report['summary']['admin_policies_count']} administrative policy assignments")
+        if report['summary']['cross_account_roles'] > 0:
+            report['recommendations'].append(f"Validate {report['summary']['cross_account_roles']} roles trusted by external accounts")
         
         return report
     
@@ -393,7 +508,7 @@ class PrivilegeAnalyzer:
             # Write header
             writer.writerow([
                 'Type', 'Name', 'Risk Level', 'Risk Score', 'Attached Policies',
-                'Inline Policies', 'Key Findings', 'Recommendations'
+                'Inline Policies', 'Cross-Account Principals', 'Key Findings', 'Recommendations'
             ])
             
             # Write entity data
@@ -408,6 +523,7 @@ class PrivilegeAnalyzer:
                     entity.get('risk_score', 0),
                     attached_count,
                     inline_count,
+                    '; '.join(entity.get('cross_account_principals', [])),
                     '; '.join(entity.get('findings', [])),
                     '; '.join(entity.get('recommendations', []))
                 ])
@@ -452,6 +568,7 @@ def main():
         print(f"Critical risk: {compliance_report['summary']['critical_risk']}")
         print(f"High risk: {compliance_report['summary']['high_risk']}")
         print(f"Admin policies: {compliance_report['summary']['admin_policies_count']}")
+        print(f"Cross-account roles: {compliance_report['summary']['cross_account_roles']}")
         print(f"\nExecutive Summary:")
         print(compliance_report['executive_summary'])
         
